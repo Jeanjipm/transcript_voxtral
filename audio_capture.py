@@ -28,6 +28,24 @@ et le relâchement de touche n'arrivait jamais.
 verrou : y bloquer provoquerait des pertes d'échantillons, et prendre un
 verrou que d'autres threads peuvent tenir longtemps est une inversion de
 priorité.
+
+## L'arrêt du flux passe par le fil audio (important)
+
+On n'appelle JAMAIS `stream.stop()`, `abort()` ni `close()` sur un flux qui
+tourne. Mesuré sur macOS 27.0.1 avec sounddevice 0.5.5 : ces trois appels
+se figent pour toujours, de façon aléatoire (entre le 3ᵉ et le 57ᵉ cycle
+sur un banc qui ne fait qu'ouvrir et arrêter le micro). C'est un
+interblocage entre PortAudio et CoreAudio : notre fil attend, dans
+`AudioOutputUnitStop`, un verrou que tient le fil audio, lequel attend, dans
+le `startStopCallback` de PortAudio, un verrou que tient notre fil. Vu de
+l'app : l'icône restait rouge après le relâchement, rien n'était transcrit,
+et il fallait quitter.
+
+La parade (`_halt_stream`) : on lève un drapeau, et c'est le callback audio
+qui arrête le flux en levant `sd.CallbackStop`. Le fil audio s'arrête alors
+lui-même, sans croiser personne. Une fois le flux inactif, `stream.stop()`
+ne fait plus que ranger l'état de PortAudio et ne peut plus se coincer.
+800 cycles sans un seul gel sur le même banc.
 """
 
 from __future__ import annotations
@@ -53,6 +71,11 @@ DTYPE = "int16"  # économise la RAM vs float32, qualité identique pour la voix
 # (permission refusée, aucun périphérique d'entrée) et doit remonter en
 # erreur visible, pas boucler.
 DEFAULT_START_RETRIES = 1
+
+# Temps laissé au fil audio pour arrêter le flux de lui-même. Un callback
+# arrive toutes les quelques dizaines de millisecondes : deux secondes sans
+# en voir un seul, c'est que le périphérique ne répond plus.
+HALT_TIMEOUT_S = 2.0
 
 
 class AudioRecorder:
@@ -87,6 +110,10 @@ class AudioRecorder:
         # dictée en cours. Écrits par le thread temps-réel, lus par `stop()`.
         self._status_events = 0
         self._last_status: Any = None
+        # Demande d'arrêt adressée au fil audio, et son accusé de réception
+        # (cf. `_halt_stream` et la docstring du module).
+        self._halt = False
+        self._halted = threading.Event()
 
     # ---- API publique ----
 
@@ -141,10 +168,10 @@ class AudioRecorder:
             self._recording = False
 
         if self._stream is not None:
-            # stream.stop() attend la fin du callback en cours (Pa_StopStream)
-            # avant de retourner : après ce point, plus aucun sample n'arrive.
+            # Après ce point, plus aucun sample n'arrive : le fil audio a
+            # fini son dernier callback avant de s'arrêter.
             try:
-                self._stream.stop()
+                self._halt_stream(self._stream)
             except sd.PortAudioError:
                 # Périphérique disparu en cours d'enregistrement (casque
                 # débranché) : on garde ce qui a été capté avant la coupure.
@@ -222,8 +249,8 @@ class AudioRecorder:
         self._ensure_stream()  # ~4,1 s, hors verrou
         try:
             assert self._stream is not None
-            self._stream.start()
-            self._stream.stop()
+            self._begin_stream(self._stream)
+            self._halt_stream(self._stream)
         except (sd.PortAudioError, OSError):
             # Stream dans un état imprévu : on le jette pour que le prochain
             # start() en reconstruise un propre plutôt que d'en hériter.
@@ -245,7 +272,41 @@ class AudioRecorder:
             channels=self.channels,
             dtype=self.dtype,
             callback=self._on_audio,
+            finished_callback=self._halted.set,
         )
+
+    def _begin_stream(self, stream: sd.InputStream) -> None:
+        """Démarre le flux, toute demande d'arrêt précédente effacée."""
+        self._halt = False
+        self._halted.clear()
+        stream.start()
+
+    def _halt_stream(self, stream: sd.InputStream) -> None:
+        """Arrête un flux qui tourne SANS risquer l'interblocage PortAudio.
+
+        Le fil audio s'arrête lui-même au callback suivant (cf. `_on_audio`
+        et la docstring du module) ; on attend qu'il l'ait fait, puis
+        `stream.stop()` range l'état de PortAudio pour permettre un nouveau
+        `start()`. Sur un flux déjà inactif, on ne fait que ce rangement.
+
+        Si le fil audio ne répond pas dans `HALT_TIMEOUT_S`, c'est qu'il ne
+        tourne plus (périphérique débranché) : on retombe sur l'arrêt
+        direct, qui dans ce cas ne croise plus personne.
+        """
+        if stream.active:
+            self._halted.clear()
+            self._halt = True
+            try:
+                if not self._halted.wait(HALT_TIMEOUT_S):
+                    print(
+                        f"[audio_capture] le fil audio n'a pas arrêté le flux "
+                        f"en {HALT_TIMEOUT_S:.0f} s (périphérique muet ?) — "
+                        f"arrêt direct.",
+                        file=sys.stderr,
+                    )
+            finally:
+                self._halt = False
+        stream.stop()
 
     def _discard_stream(self) -> None:
         """Arrête et ferme le stream courant, sans jamais lever."""
@@ -253,7 +314,9 @@ class AudioRecorder:
         if stream is None:
             return
         try:
-            stream.stop()
+            # Jamais de close() sur un flux qui tourne : même interblocage
+            # que stop() (cf. la docstring du module).
+            self._halt_stream(stream)
         except Exception:  # noqa: BLE001 — on ferme quoi qu'il arrive
             pass
         try:
@@ -277,7 +340,7 @@ class AudioRecorder:
             try:
                 self._ensure_stream()
                 assert self._stream is not None
-                self._stream.start()
+                self._begin_stream(self._stream)
                 return
             except (sd.PortAudioError, OSError) as exc:
                 last_error = exc
@@ -358,7 +421,13 @@ class AudioRecorder:
         `status` signale les incidents du pilote (overflow = échantillons
         perdus). On se contente de les compter et de garder le dernier : ni
         verrou ni écriture ici, c'est `stop()` qui les journalise.
+
+        `_halt` : c'est ICI que le flux s'arrête (cf. `_halt_stream`).
+        `stop()` baisse `_recording` avant de lever `_halt`, donc aucun
+        échantillon de la dictée n'est perdu par cette sortie.
         """
+        if self._halt:
+            raise sd.CallbackStop
         if not self._recording:
             return
         if status:

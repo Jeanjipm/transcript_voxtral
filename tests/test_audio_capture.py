@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -20,8 +22,19 @@ def mock_inputstream(monkeypatch: pytest.MonkeyPatch):
     """
     factory = MagicMock(name="InputStreamFactory")
     factory.return_value = MagicMock(name="InputStreamInstance")
+    # Un MagicMock n'a pas de fil audio : le flux est vu comme déjà inactif,
+    # et l'arrêt se réduit au rangement `stream.stop()`.
+    factory.return_value.active = False
     monkeypatch.setattr("audio_capture.sd.InputStream", factory)
     return factory
+
+
+@pytest.fixture(autouse=True)
+def _short_halt_timeout(monkeypatch: pytest.MonkeyPatch):
+    """Les faux flux construits à la main dans certains tests se disent
+    actifs sans jamais appeler le callback : sans ce réglage, chacun
+    attendrait deux vraies secondes le fil audio."""
+    monkeypatch.setattr(audio_capture, "HALT_TIMEOUT_S", 0.05)
 
 
 @pytest.fixture
@@ -603,3 +616,142 @@ def test_driver_status_count_resets_between_recordings(
     rec.stop().unlink()
 
     assert "signalement" not in capsys.readouterr().err
+
+
+# ---- Arrêt du flux par le fil audio (interblocage PortAudio / CoreAudio) ----
+#
+# Mesuré sur macOS 27 : `stop()`, `abort()` et `close()` appelés sur un flux
+# qui tourne se figent pour toujours, au hasard. Ces tests vérifient qu'on ne
+# le fait plus jamais : le flux doit s'être arrêté de lui-même avant.
+
+
+class LiveStream:
+    """Faux flux AVEC un fil audio, qui se comporte comme PortAudio.
+
+    Le fil appelle le callback en boucle ; quand celui-ci lève
+    `CallbackStop`, le flux devient inactif et `finished_callback` est
+    appelé. Tout `stop()` ou `close()` reçu flux actif est noté : c'est
+    l'appel qui se fige en vrai.
+    """
+
+    def __init__(self, callback, finished_callback, mute: bool = False, **_kw):
+        self._callback = callback
+        self._finished = finished_callback
+        self._mute = mute
+        self._thread: threading.Thread | None = None
+        self.active = False
+        self.unsafe_calls: list[str] = []
+        self.stops = 0
+        self.closed = False
+
+    def start(self) -> None:
+        self.active = True
+        if self._mute:
+            return  # périphérique débranché : plus aucun callback
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        chunk = np.ones((16, 1), dtype="int16")
+        while True:
+            try:
+                self._callback(chunk, 16, None, None)
+            except audio_capture.sd.CallbackStop:
+                break
+            time.sleep(0.001)
+        self.active = False
+        self._finished()
+
+    def stop(self) -> None:
+        if self.active and not self._mute:
+            self.unsafe_calls.append("stop")
+        self.active = False
+        self.stops += 1
+
+    def close(self) -> None:
+        if self.active and not self._mute:
+            self.unsafe_calls.append("close")
+        self.closed = True
+
+
+@pytest.fixture
+def live_streams(monkeypatch: pytest.MonkeyPatch) -> list[LiveStream]:
+    created: list[LiveStream] = []
+
+    def factory(**kwargs):
+        stream = LiveStream(kwargs["callback"], kwargs["finished_callback"])
+        created.append(stream)
+        return stream
+
+    monkeypatch.setattr("audio_capture.sd.InputStream", factory)
+    monkeypatch.setattr(audio_capture, "HALT_TIMEOUT_S", 2.0)
+    return created
+
+
+def test_stop_lets_the_audio_thread_stop_the_stream(
+    rec: AudioRecorder, live_streams: list[LiveStream]
+):
+    """Le correctif : `stream.stop()` n'est appelé qu'une fois le flux
+    arrêté de lui-même, et le son capté est bien dans le WAV."""
+    rec.start()
+    time.sleep(0.03)
+    wav = rec.stop()
+
+    stream = live_streams[0]
+    assert stream.unsafe_calls == []
+    assert stream.stops == 1  # le rangement, flux inactif
+    assert wav.stat().st_size > 44  # plus qu'un en-tête : du son a été capté
+    wav.unlink()
+
+
+def test_stream_can_record_again_after_a_stop(
+    rec: AudioRecorder, live_streams: list[LiveStream]
+):
+    """La demande d'arrêt ne doit pas survivre à la dictée : sinon la
+    suivante s'arrêterait au premier callback, sans rien capter."""
+    for _ in range(3):
+        rec.start()
+        time.sleep(0.03)
+        wav = rec.stop()
+        assert wav.stat().st_size > 44
+        wav.unlink()
+
+    assert len(live_streams) == 1  # le flux est resté le même, gardé chaud
+    assert live_streams[0].unsafe_calls == []
+
+
+def test_prewarm_never_stops_a_running_stream(
+    rec: AudioRecorder, live_streams: list[LiveStream]
+):
+    rec.prewarm()
+
+    assert live_streams[0].unsafe_calls == []
+    assert live_streams[0].active is False
+
+
+def test_shutdown_never_closes_a_running_stream(
+    rec: AudioRecorder, live_streams: list[LiveStream]
+):
+    """Quitter (ou changer de micro) pendant une dictée : `close()` se fige
+    comme `stop()` sur un flux qui tourne."""
+    rec.start()
+    time.sleep(0.01)
+    rec.shutdown()
+
+    assert live_streams[0].unsafe_calls == []
+    assert live_streams[0].closed is True
+
+
+def test_halt_falls_back_to_direct_stop_when_device_is_mute(
+    rec: AudioRecorder, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """Micro débranché en pleine dictée : plus aucun callback ne vient
+    arrêter le flux. On ne doit pas attendre pour toujours."""
+    stream = LiveStream(lambda *a: None, lambda: None, mute=True)
+    monkeypatch.setattr("audio_capture.sd.InputStream", lambda **_kw: stream)
+
+    rec.start()
+    rec.stop().unlink()
+
+    assert stream.stops == 1
+    assert "arrêt direct" in capsys.readouterr().err
