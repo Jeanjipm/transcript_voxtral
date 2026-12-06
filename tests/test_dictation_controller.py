@@ -1008,3 +1008,71 @@ def test_failing_threshold_provider_falls_back_to_the_fixed_one(
     ctrl._handle_start()
     ctrl._handle_stop()
     cb.submit_transcription.assert_not_called()  # seuil fixe de −45 appliqué
+
+
+# ---- Chien de garde : worker figé sur une commande ----
+
+
+def test_release_is_traced_before_the_microphone_is_stopped(
+    ctrl, recorder, capsys
+):
+    """Sans cette trace, un arrêt de micro figé ne laissait rien dans le
+    journal : impossible de distinguer du relâchement jamais reçu."""
+    ctrl._handle_start()
+    capsys.readouterr()
+    seen: list[str] = []
+    wav = recorder.stop.return_value
+
+    def stop_and_peek():
+        seen.append(capsys.readouterr().err)
+        return wav
+
+    recorder.stop.side_effect = stop_and_peek
+    ctrl._tail_padding_ms = 0
+    ctrl._handle_stop()
+
+    assert "relâchement reçu" in seen[0]
+
+
+def test_watchdog_reports_a_stalled_worker_once(ctrl, cb, capsys):
+    ctrl._busy_label = "stop"
+    ctrl._busy_since = 100.0
+
+    assert ctrl._check_stall(now=105.0) is False  # encore dans les temps
+    assert ctrl._check_stall(now=125.0) is True
+    assert ctrl._check_stall(now=130.0) is False  # déjà signalé
+
+    cb.on_error.assert_called_once()
+    assert cb.on_error.call_args.args[0] == "Dictée bloquée"
+    assert "BLOQUÉ" in capsys.readouterr().err
+
+
+def test_watchdog_is_silent_when_the_worker_is_idle(ctrl, cb):
+    assert ctrl._check_stall(now=10_000.0) is False
+    cb.on_error.assert_not_called()
+
+
+def test_watchdog_runs_on_its_own_thread(ctrl, cb, recorder, monkeypatch):
+    """Le cas réel : le worker est figé DANS une commande. Le coupe-circuit
+    de durée maximale, qui vit sur ce worker, ne peut rien ; le chien de
+    garde, lui, doit quand même parler."""
+    import threading
+
+    import dictation_controller
+
+    monkeypatch.setattr(dictation_controller, "_STALL_S", 0.05)
+    monkeypatch.setattr(dictation_controller, "_WATCHDOG_TICK_S", 0.01)
+    release = threading.Event()
+    recorder.prewarm.side_effect = lambda: release.wait(5)
+
+    ctrl.start()
+    ctrl.request_prewarm()
+    try:
+        deadline = time.monotonic() + 2
+        while not cb.on_error.called and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert cb.on_error.called
+        assert cb.on_error.call_args.args[0] == "Dictée bloquée"
+    finally:
+        release.set()
+        ctrl.shutdown(wait=True)

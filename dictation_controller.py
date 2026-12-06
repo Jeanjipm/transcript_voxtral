@@ -62,6 +62,7 @@ unique, il sérialise les transcriptions et l'ordre est préservé.
 from __future__ import annotations
 
 import enum
+import faulthandler
 import functools
 import queue
 import sys
@@ -110,6 +111,16 @@ _TICK_S = 0.5
 # les commandes, ce qui est sans conséquence (la machine à états déduplique
 # déjà les appuis répétés).
 _QUEUE_MAX = 8
+
+# Chien de garde : au-delà de cette durée passée sur UNE commande, le worker
+# est considéré comme figé. Large exprès : l'opération légitime la plus
+# longue est la reconstruction du flux micro à froid (~4 s, deux fois en cas
+# de reprise). Constaté avant ce garde : un arrêt de micro figé dans
+# PortAudio laissait l'icône rouge indéfiniment, sans un mot — et le
+# coupe-circuit de durée maximale, qui tourne sur ce même worker, était figé
+# avec lui.
+_STALL_S = 20.0
+_WATCHDOG_TICK_S = 1.0
 
 
 class State(enum.Enum):
@@ -238,6 +249,13 @@ class DictationController:
         # affiché ne peut plus se déduire du seul `_state`.
         self._in_flight = 0
 
+        # Suivi du travail en cours, lu par le chien de garde depuis SON fil
+        # (cf. `_check_stall`). Écritures atomiques, pas de verrou.
+        self._busy_since: float | None = None
+        self._busy_label = ""
+        self._stall_reported_for: float | None = None
+        self._watchdog: threading.Thread | None = None
+
     # ---- Cycle de vie ----
 
     def start(self) -> None:
@@ -250,6 +268,10 @@ class DictationController:
             target=self._run, daemon=True, name="dictation-worker"
         )
         self._thread.start()
+        self._watchdog = threading.Thread(
+            target=self._watch, daemon=True, name="dictation-watchdog"
+        )
+        self._watchdog.start()
 
     def shutdown(self, wait: bool = False, timeout: float = 2.0) -> None:
         """Demande l'arrêt. `wait=False` pour ne jamais bloquer le main thread.
@@ -317,17 +339,69 @@ class DictationController:
             try:
                 command = self._queue.get(timeout=_TICK_S)
             except queue.Empty:
-                self._safe(self._on_tick)
+                self._supervised("surveillance", self._on_tick)
                 continue
 
             if command is _Command.SHUTDOWN:
                 break
 
-            self._safe(functools.partial(self._handle, command))
+            self._supervised(
+                command.value, functools.partial(self._handle, command)
+            )
 
         # Quoi qu'il soit arrivé à la commande en file, on finit toujours ici :
         # micro arrêté et libéré.
         self._safe(self._handle_shutdown)
+
+    def _supervised(self, label: str, fn: Callable[[], None]) -> None:
+        """`_safe`, en disant au chien de garde depuis quand on y est."""
+        self._busy_label = label
+        self._busy_since = time.monotonic()
+        try:
+            self._safe(fn)
+        finally:
+            self._busy_since = None
+
+    def _watch(self) -> None:
+        """Boucle du chien de garde. Fil à part : c'est tout son intérêt."""
+        while not self._stop_event.wait(_WATCHDOG_TICK_S):
+            try:
+                self._check_stall()
+            except Exception:  # noqa: BLE001 — ne jamais perdre ce fil
+                traceback.print_exc()
+
+    def _check_stall(self, now: float | None = None) -> bool:
+        """Signale un worker figé sur une commande. Une fois par blocage.
+
+        On ne sait pas débloquer un fil coincé dans une bibliothèque native ;
+        on peut en revanche le DIRE tout de suite, avec la pile de tous les
+        fils dans le journal, au lieu de laisser l'utilisateur tenir une
+        touche devant une icône rouge. Retourne True si une alerte est partie.
+        """
+        since = self._busy_since
+        if since is None:
+            return False
+        now = time.monotonic() if now is None else now
+        elapsed = now - since
+        if elapsed < _STALL_S or self._stall_reported_for == since:
+            return False
+        self._stall_reported_for = since
+
+        self._trace(
+            f"BLOQUÉ depuis {elapsed:.0f} s sur la commande "
+            f"« {self._busy_label} » — pile des fils ci-dessous"
+        )
+        try:
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        except Exception:  # noqa: BLE001 — stderr sans descripteur (tests)
+            pass
+        self._cb.on_error(
+            "Dictée bloquée",
+            "Voxtral ne répond plus (le micro ou le système audio est "
+            "figé). Quitte Voxtral depuis son menu puis relance-le : la "
+            "dictée en cours est perdue.",
+        )
+        return True
 
     def _safe(self, fn: Callable[[], None]) -> None:
         """Exécute `fn` en garantissant qu'aucune exception ne s'échappe.
@@ -425,6 +499,10 @@ class DictationController:
         if self._state is not State.RECORDING:
             self._log_drop("stop", self._state)
             return
+
+        # Tracé AVANT l'arrêt du micro : c'est ce qui manquait pour voir, dans
+        # le journal, qu'un blocage venait de l'arrêt et non du clavier.
+        self._trace("relâchement reçu")
 
         # On continue d'enregistrer un court instant après le relâchement.
         # Mesuré : sans ça, le micro s'arrêtait 0,1 ms après le relâchement,

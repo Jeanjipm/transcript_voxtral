@@ -90,6 +90,14 @@ class _PortAudioErrorStub(Exception):
 
 
 _sd.PortAudioError = _PortAudioErrorStub
+
+
+class _CallbackStopStub(Exception):
+    """Stub de sd.CallbackStop : le callback audio la lève pour arrêter le
+    flux depuis le fil audio (cf. audio_capture._halt_stream)."""
+
+
+_sd.CallbackStop = _CallbackStopStub
 _sd.CallbackFlags = MagicMock()
 
 # Tout attribut d'un module factice que des tests remplacent avec
